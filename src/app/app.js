@@ -9,6 +9,8 @@ const path = require('path');
 const config = require("../config");
 const { MyDataSource } = require("./myDataSource");
 const { DocumentService } = require("./documentService");
+const { EnhancedDocumentService } = require("./enhancedDocumentService");
+const { IntentDetector } = require("./intentDetector");
 
 // Create storage for conversation history
 const storage = new LocalStorage();
@@ -17,12 +19,22 @@ const storage = new LocalStorage();
 const dataSource = new MyDataSource("company-knowledge");
 dataSource.init();
 
-// Initialize document service
+// Initialize document services
 const documentService = new DocumentService(
     config.azureOpenAIKey || 'dummy-key', 
     config.azureOpenAIEndpoint || 'https://dummy.openai.azure.com', 
     config.azureOpenAIDeploymentName || 'dummy-deployment'
 );
+
+// Initialize enhanced document service for both Prereq and HLD
+const enhancedDocumentService = new EnhancedDocumentService(
+    config.azureOpenAIKey || 'dummy-key', 
+    config.azureOpenAIEndpoint || 'https://dummy.openai.azure.com', 
+    config.azureOpenAIDeploymentName || 'dummy-deployment'
+);
+
+// Initialize intent detector
+const intentDetector = new IntentDetector();
 
 // Auto-process the PDF template on startup
 async function initializeDocumentService() {
@@ -31,6 +43,7 @@ async function initializeDocumentService() {
     if (fs.existsSync(pdfPath)) {
       console.log('🔄 Auto-processing PDF template...');
       await documentService.initialize(pdfPath);
+      await enhancedDocumentService.initialize(pdfPath);
       console.log('✅ PDF template processed successfully!');
     } else {
       console.warn('⚠️ PDF template not found at:', pdfPath);
@@ -40,8 +53,20 @@ async function initializeDocumentService() {
   }
 }
 
-// Initialize the document service on startup
+// Auto-process the HLD Word templates on startup
+async function initializeHLDService() {
+  try {
+    console.log('🔄 Auto-processing HLD Word templates...');
+    await enhancedDocumentService.initializeHLD();
+    console.log('✅ HLD Word templates processed successfully!');
+  } catch (error) {
+    console.error('❌ Failed to process HLD Word templates:', error);
+  }
+}
+
+// Initialize the document services on startup
 initializeDocumentService();
+initializeHLDService();
 
 // Load instructions from file on initialization
 function loadInstructions() {
@@ -89,19 +114,25 @@ app.on('message', async ({ send, activity }) => {
   try {
     // Check if this is a document generation request
     if (activity.text.toLowerCase().includes('generate document') || 
-        activity.text.toLowerCase().includes('create document')) {
+        activity.text.toLowerCase().includes('create document') ||
+        activity.text.toLowerCase().includes('generate hld') ||
+        activity.text.toLowerCase().includes('create hld') ||
+        activity.text.toLowerCase().includes('generate prereq') ||
+        activity.text.toLowerCase().includes('create prereq')) {
       
-      await handleDocumentGeneration(activity, send);
+      await handleEnhancedDocumentGeneration(activity, send);
       return;
     }
 
 
     // Check for help commands
     if (activity.text.toLowerCase().includes('help') || activity.text.toLowerCase().includes('commands')) {
-      await send(`🤖 **Microsoft Security Prerequisites Document Generator**
+      const status = enhancedDocumentService.getStatus();
+      await send(`🤖 **Microsoft Security Document Generator**
 
 **Available Commands:**
-• \`Generate document for [Customer Name] with [Technologies] authored by [Author]\` - Create a Word document
+• \`Generate document for [Customer Name] with [Technologies] authored by [Author]\` - Create Prereq document
+• \`Generate HLD for [Customer Name] with [Technologies] authored by [Author]\` - Create HLD document
 • Ask questions about Microsoft security technologies
 
 **Supported Technologies:**
@@ -113,8 +144,11 @@ app.on('message', async ({ send, activity }) => {
 
 **Example Usage:**
 \`Generate document for Acme Corp with Entra ID P1, Microsoft Defender for Identity authored by John Doe\`
+\`Generate HLD for Acme Corp with Microsoft Defender for Identity authored by John Doe\`
 
-**Current Status:** ${documentService.isInitialized ? '✅ Ready for document generation' : '🔄 Processing PDF template...'}`);
+**Current Status:**
+• Prereq Documents: ${status.prereqInitialized ? '✅ Ready' : '🔄 Processing...'}
+• HLD Documents: ${status.hldInitialized ? '✅ Ready' : '🔄 Processing...'}`);
       return;
     }
 
@@ -162,6 +196,62 @@ app.on('message', async ({ send, activity }) => {
   }
 });
 
+async function handleEnhancedDocumentGeneration(activity, send) {
+  try {
+    // Analyze the user message to detect intent
+    const analysis = intentDetector.analyzeMessage(activity.text);
+    
+    // Validate the analysis
+    const validation = intentDetector.validateAnalysis(analysis);
+    if (!validation.isValid) {
+      await send(`Please provide: ${validation.missingFields.join(', ')}. Example: "Generate document for Acme Corp with Entra ID P1, Microsoft Defender for Identity, authored by John Doe"`);
+      return;
+    }
+
+    // Check service availability based on document type
+    const status = enhancedDocumentService.getStatus();
+    if (analysis.documentType === 'PREREQ' && !status.prereqInitialized) {
+      await send('🔄 Prereq template is still being processed. Please wait a moment and try again.');
+      return;
+    }
+    
+    if (analysis.documentType === 'HLD' && !status.hldInitialized) {
+      await send('🔄 HLD template is still being processed. Please wait a moment and try again.');
+      return;
+    }
+
+    // Generate the appropriate document
+    const docType = analysis.documentType === 'HLD' ? 'HLD' : 'Prereq';
+    await send(`🔄 Generating your ${docType} document... This may take a few moments.`);
+    
+    let result;
+    if (analysis.documentType === 'HLD') {
+      result = await enhancedDocumentService.generateHLDDocument(
+        analysis.customerName,
+        analysis.technologies,
+        analysis.authorDetails
+      );
+    } else {
+      result = await enhancedDocumentService.generatePrereqDocument(
+        analysis.customerName,
+        analysis.technologies,
+        analysis.authorDetails
+      );
+    }
+
+    if (result.success) {
+      await send(`✅ ${docType} document generated successfully!\n\n📄 Filename: ${result.filename}\n📁 Location: ${result.outputPath}\n📊 Sections: ${result.message}`);
+    } else {
+      await send(`❌ Error generating ${docType} document: ${result.error}`);
+    }
+
+  } catch (error) {
+    console.error('Error in enhanced document generation:', error);
+    await send('❌ Sorry, I encountered an error while generating the document.');
+  }
+}
+
+// Keep the original function for backward compatibility
 async function handleDocumentGeneration(activity, send) {
   try {
     // Parse the document generation request
